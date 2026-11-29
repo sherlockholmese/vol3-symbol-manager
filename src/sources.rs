@@ -58,10 +58,20 @@ impl SymbolEntry {
 
 pub const USER_AGENT: &str = concat!("vol3sm/", env!("CARGO_PKG_VERSION"));
 
+/// Every index that was fetched. Individual sources can fail without taking
+/// the whole command down; `failures` carries one message per unreachable
+/// source so the caller can warn while still searching the rest.
+pub struct FetchedIndexes {
+    pub entries: Vec<SymbolEntry>,
+    pub failures: Vec<String>,
+}
+
 /// Fetch every index concurrently. `on_done` runs once per finished source.
-pub fn fetch_all_sources(on_done: impl Fn() + Sync) -> Result<Vec<SymbolEntry>> {
+pub fn fetch_all_sources(on_done: impl Fn() + Sync) -> Result<FetchedIndexes> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(60))
         .build()?;
 
     let results = std::thread::scope(|scope| {
@@ -84,10 +94,20 @@ pub fn fetch_all_sources(on_done: impl Fn() + Sync) -> Result<Vec<SymbolEntry>> 
     });
 
     let mut entries = Vec::new();
-    for result in results {
-        entries.extend(result?);
+    let mut failures = Vec::new();
+    for (source, result) in SOURCES.iter().zip(results) {
+        match result {
+            Ok(source_entries) => entries.extend(source_entries),
+            Err(err) => failures.push(format!("{}: {err:#}", source.name)),
+        }
     }
-    Ok(entries)
+    if entries.is_empty() && !failures.is_empty() {
+        anyhow::bail!(
+            "No symbol index could be fetched ({})",
+            failures.join("; ")
+        );
+    }
+    Ok(FetchedIndexes { entries, failures })
 }
 
 fn fetch_source(client: &reqwest::blocking::Client, source: &Source) -> Result<Vec<SymbolEntry>> {

@@ -27,6 +27,10 @@ pub fn danger(s: &str) -> ColoredString {
     s.red().bold()
 }
 
+pub fn warning(s: &str) -> ColoredString {
+    s.yellow().bold()
+}
+
 pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }

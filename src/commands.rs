@@ -11,7 +11,11 @@ fn fetch_indexes() -> Result<Vec<SymbolEntry>> {
     let pb = ui::spinner(SOURCES.len() as u64, "fetching indexes");
     let result = fetch_all_sources(|| pb.inc(1));
     pb.finish_and_clear();
-    result
+    let fetched = result?;
+    for failure in &fetched.failures {
+        eprintln!("{}  {}", ui::warning("warning"), failure);
+    }
+    Ok(fetched.entries)
 }
 
 /// Render entries as a numbered tree and cache them in display order so the

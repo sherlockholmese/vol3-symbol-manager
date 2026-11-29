@@ -257,7 +257,8 @@ pub fn cmd_generate(mut args: GenerateArgs) -> Result<()> {
             check_deb(&archive, &args, &package.version)?;
         }
         let root = workspace.path().join("extracted");
-        fs::create_dir(&root)?;
+        fs::create_dir(&root)
+            .with_context(|| format!("Cannot create {}", root.display()))?;
         let pb = ui::activity("extracting");
         let extracted = match package.format {
             PackageFormat::Deb => Command::new("dpkg-deb")
@@ -301,11 +302,32 @@ fn package_label(url: &str) -> String {
 }
 
 fn preflight(program: &Path, option: &str, hint: &str) -> Result<()> {
-    let output = Command::new(program)
-        .arg(option)
-        .output()
+    let output = run_retrying_text_busy(|| Command::new(program).arg(option).output())
         .with_context(|| format!("Cannot run {}. {hint}", program.display()))?;
     check_output(output, &format!("{} {option}", program.display()))
+}
+
+/// Executing an executable right after writing it can transiently fail with
+/// `Text file busy` while a filesystem flushes the just-closed write handle
+/// (seen on network filesystems and under heavy I/O). Retry briefly before
+/// treating it as a real failure.
+pub(crate) fn run_retrying_text_busy(
+    spawn: impl Fn() -> std::io::Result<std::process::Output>,
+) -> Result<std::process::Output> {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..=ATTEMPTS {
+        match spawn() {
+            Ok(output) => return Ok(output),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("the loop either returns or errors on the last attempt")
 }
 
 fn check_output(output: std::process::Output, label: &str) -> Result<()> {
@@ -341,17 +363,28 @@ fn check_elf(path: &Path, arch: &str) -> Result<()> {
         2 => u16::from_be_bytes([header[18], header[19]]),
         _ => bail!("Invalid ELF byte order"),
     };
-    let expected = match arch {
-        "amd64" => 62,
-        "i386" => 3,
-        "arm64" => 183,
-        "armhf" | "armel" => 40,
-        "ppc64el" => 21,
-        "s390x" => 22,
-        "riscv64" => 243,
-        "loongarch64" => 258,
+    let (expected_class, expected) = match arch {
+        "amd64" => (2, 62),
+        "i386" => (1, 3),
+        "arm64" => (2, 183),
+        "armhf" | "armel" => (1, 40),
+        "ppc64el" => (2, 21),
+        "s390x" => (2, 22),
+        "riscv64" => (2, 243),
+        "loongarch64" => (2, 258),
         _ => bail!("Unsupported architecture {arch}"),
     };
+    let class = header[4];
+    if class != 1 && class != 2 {
+        bail!("Invalid ELF class");
+    }
+    if class != expected_class {
+        bail!(
+            "Kernel ELF is {}-bit but --arch {arch} expects {}-bit",
+            if class == 1 { "32" } else { "64" },
+            if expected_class == 1 { "32" } else { "64" }
+        );
+    }
     if machine != expected {
         bail!(
             "Kernel ELF architecture does not match --arch {arch} (ELF machine {machine}, expected {expected})"
@@ -635,6 +668,7 @@ mod tests {
         let elf = root.path().join("vmlinux with spaces");
         let mut header = [0u8; 20];
         header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
         header[5] = 1;
         header[18] = 62;
         fs::write(&elf, header).unwrap();
@@ -717,10 +751,24 @@ mod tests {
         let file = NamedTempFile::new().unwrap();
         let mut header = [0u8; 20];
         header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 2;
         header[5] = 1;
         header[18] = 183;
         fs::write(file.path(), header).unwrap();
         check_elf(file.path(), "arm64").unwrap();
         assert!(check_elf(file.path(), "amd64").is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_elf_class() {
+        let file = NamedTempFile::new().unwrap();
+        let mut header = [0u8; 20];
+        header[..4].copy_from_slice(b"\x7fELF");
+        header[4] = 1; // 32-bit ELF carrying an arm64 machine code
+        header[5] = 1;
+        header[18] = 183;
+        fs::write(file.path(), header).unwrap();
+        assert!(check_elf(file.path(), "arm64").is_err());
+        assert!(check_elf(file.path(), "i386").is_err()); // machine mismatch
     }
 }

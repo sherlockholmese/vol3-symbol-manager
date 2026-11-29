@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Find the volatility3 symbols directory.
 /// Checks VOL3_SYMBOLS_DIR env var first, then common installation paths.
 pub fn find_symbols_dir() -> Result<PathBuf> {
-    if let Ok(dir) = std::env::var("VOL3_SYMBOLS_DIR") {
+    if let Ok(dir) = std::env::var("VOL3_SYMBOLS_DIR")
+        && !dir.is_empty()
+    {
         let path = PathBuf::from(&dir);
         if path.is_dir() {
             return Ok(path);
@@ -70,23 +73,38 @@ pub fn dest_dir_for(symbols_dir: &Path, repo_path: &str) -> PathBuf {
     symbols_dir.join(sub)
 }
 
-/// Recursively collect all .json.xz files under the symbols directory.
+/// Recursively collect all symbol files under the symbols directory.
 pub fn list_local_symbols(symbols_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut results = Vec::new();
-    collect_xz(symbols_dir, &mut results)?;
+    let mut visited = HashSet::new();
+    collect_xz(symbols_dir, &mut results, &mut visited)?;
+    // A directory reachable through a symlink can surface the same file
+    // twice; keep one entry per real file.
+    let mut seen = HashSet::new();
+    results.retain(|path| seen.insert(dedupe_key(path)));
     results.sort();
     Ok(results)
 }
 
-fn collect_xz(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn dedupe_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_xz(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut HashSet<PathBuf>) -> Result<()> {
     if !dir.exists() {
+        return Ok(());
+    }
+    // Symlinked directories are followed once, but never twice: a cycle such
+    // as a/link -> . would otherwise recurse forever.
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canonical) {
         return Ok(());
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            collect_xz(&path, out)?;
+            collect_xz(&path, out, visited)?;
         } else if is_symbol_file(&path) {
             out.push(path);
         }
@@ -188,5 +206,21 @@ mod tests {
         assert!(is_symbol_file(Path::new("foo.json.xz")));
         assert!(is_symbol_file(Path::new("foo.json.gz")));
         assert!(!is_symbol_file(Path::new("foo.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn survives_symlink_cycles_and_deduplicates_symlinked_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.json.xz"), b"x").unwrap();
+        // A cycle: root/loop -> root must not recurse forever.
+        std::os::unix::fs::symlink(root.path(), root.path().join("loop")).unwrap();
+        // The same file reachable through a symlinked directory.
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(root.path(), root.path().join("sub/link")).unwrap();
+
+        let files = list_local_symbols(root.path()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.contains(&root.path().join("a.json.xz")));
     }
 }
